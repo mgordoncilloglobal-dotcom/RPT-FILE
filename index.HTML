@@ -1,0 +1,860 @@
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  onSnapshot, 
+  deleteDoc,
+  writeBatch
+} from 'firebase/firestore';
+import {
+  LayoutDashboard,
+  Table,
+  PlusCircle,
+  Search,
+  Trash2,
+  Printer,
+  History,
+  ShieldAlert,
+  Layers,
+  ChevronDown,
+  FileSpreadsheet,
+  FileText,
+  CheckCircle2,
+  Cloud,
+  CloudOff,
+  User as UserIcon,
+  AlertTriangle,
+  X,
+  Share2,
+  Copy,
+  Users,
+  Download,
+  Upload,
+  RefreshCw
+} from 'lucide-react';
+
+// Firebase Configuration from environment
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'rpt-processing-v2';
+
+// External libraries for export
+const loadScript = (src) => {
+  return new Promise((resolve) => {
+    const script = document.createElement('script');
+    script.src = src;
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+  });
+};
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [data, setData] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedWorkflow, setSelectedWorkflow] = useState('magInitial');
+  const [dashFilter, setDashFilter] = useState({ type: null });
+  const [showSaveToast, setShowSaveToast] = useState(false);
+  const [toastMessage, setToastMessage] = useState("Sync Complete");
+  const [deleteConfirm, setDeleteConfirm] = useState(null); 
+  const [showShareModal, setShowShareModal] = useState(false);
+  const fileInputRef = useRef(null);
+
+  // 1. Authentication Setup (RULE 3)
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          try {
+            await signInWithCustomToken(auth, __initial_auth_token);
+          } catch (e) {
+            // If token fails, fall back to anonymous to ensure app opens
+            await signInAnonymously(auth);
+          }
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Critical Auth error:", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 2. Data Fetching (RULE 1 & 2)
+  useEffect(() => {
+    if (!user) return;
+
+    const publicDataRef = collection(db, 'artifacts', appId, 'public', 'data', 'rpt_logs');
+    
+    const unsubscribe = onSnapshot(publicDataRef, (snapshot) => {
+      const logs = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setData(logs);
+      setLoading(false);
+    }, (error) => {
+      console.error("Firestore sync error:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // Load export scripts
+  useEffect(() => { 
+    loadScript('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js');
+    loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
+    loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.25/jspdf.plugin.autotable.min.js');
+  }, []);
+
+  const WORKFLOW_STEPS = [
+    { id: 'magInitial', label: 'MAG Initial', sla: 8 },
+    { id: 'treasuryUbp', label: 'Treasury (UBP)', sla: 3 },
+    { id: 'magFinal', label: 'MAG Final', sla: 3 },
+    { id: 'signatory', label: 'Signatory', sla: 3 },
+    { id: 'treasuryMc', label: 'Treasury (MC)', sla: 3 },
+    { id: 'ap', label: 'Accounts Payable', sla: 3 },
+    { id: 'ea', label: 'EA Status', sla: 0 }
+  ];
+
+  const ENDORSEMENT_TYPES = [
+    "Normal", "Rush", "Declined MAG Initial", "Declined MAG Final", "Declined Signatory", "Returned Checks"
+  ];
+
+  const triggerToast = (msg) => {
+    setToastMessage(msg);
+    setShowSaveToast(true);
+    setTimeout(() => setShowSaveToast(false), 2500);
+  };
+
+  const copyToClipboard = (text) => {
+    const textArea = document.createElement("textarea");
+    textArea.value = text;
+    document.body.appendChild(textArea);
+    textArea.select();
+    try {
+      document.execCommand('copy');
+      triggerToast("Link Copied!");
+    } catch (err) {
+      console.error('Fallback copy failed', err);
+    }
+    document.body.removeChild(textArea);
+  };
+
+  const saveToCloud = async (id, updatedFields) => {
+    if (!user) return;
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'rpt_logs', id.toString());
+      await setDoc(docRef, updatedFields, { merge: true });
+      triggerToast("Sync Complete");
+    } catch (err) {
+      console.error("Error saving to cloud:", err);
+    }
+  };
+
+  const exportWorkspace = () => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `RPT_Workspace_${new Date().toISOString().split('T')[0]}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    triggerToast("Workspace Exported");
+  };
+
+  const importWorkspace = async (e) => {
+    const file = e.target.files[0];
+    if (!file || !user) return;
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const importedData = JSON.parse(event.target.result);
+        if (!Array.isArray(importedData)) throw new Error("Invalid format");
+        
+        const batch = writeBatch(db);
+        importedData.forEach((item) => {
+          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'rpt_logs', item.id);
+          batch.set(docRef, item);
+        });
+        await batch.commit();
+        triggerToast("Import Successful");
+      } catch (err) {
+        console.error("Import failed:", err);
+        triggerToast("Import Error: Invalid File");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = ''; // Reset input
+  };
+
+  const getWorkflowMetadata = (item, stepId) => {
+    const step = WORKFLOW_STEPS.find(s => s.id === stepId);
+    const inDateStr = item[`${stepId}InDate`];
+    const outDateStr = item[`${stepId}OutDate`];
+    const isDone = item[`${stepId}Status`] === 'Done' || (stepId === 'ea' && item.eaStatus === 'Paid');
+   
+    if (!inDateStr || item[`${stepId}Status`] === 'Waiting') return { status: 'Waiting', overdueDays: 0 };
+
+    const today = new Date();
+    today.setHours(0,0,0,0);
+    const dueDate = item.dueDate ? new Date(item.dueDate) : null;
+    const inDate = new Date(inDateStr);
+    const compareDate = outDateStr ? new Date(outDateStr) : today;
+    const diffMs = compareDate - inDate;
+    const daysHeld = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+   
+    const isPastGlobalDue = dueDate && today > dueDate;
+    const wasPastGlobalDueAtCompletion = dueDate && outDateStr && new Date(outDateStr) > dueDate;
+   
+    let overdueDays = 0;
+    let hasBeenOverdue = false;
+
+    if (stepId === 'magInitial') {
+        if (isPastGlobalDue || wasPastGlobalDueAtCompletion) {
+            hasBeenOverdue = true;
+            const refDate = outDateStr ? new Date(outDateStr) : today;
+            const dueDiff = refDate - dueDate;
+            overdueDays = Math.max(0, Math.floor(dueDiff / (1000 * 60 * 60 * 24)));
+        }
+    } else {
+        if (daysHeld > step.sla || isPastGlobalDue || wasPastGlobalDueAtCompletion) {
+            hasBeenOverdue = true;
+            overdueDays = daysHeld > step.sla ? (daysHeld - step.sla) : 0;
+        }
+    }
+
+    return {
+        status: isDone ? 'Done' : (hasBeenOverdue ? 'Overdue' : 'Pending'),
+        overdueDays,
+        hasBeenOverdue,
+        isPastGlobalDue: isPastGlobalDue || wasPastGlobalDueAtCompletion,
+        isReprocessed: !!item.previousApv || !!item.reprocessApv
+    };
+  };
+
+  const addNewRow = async () => {
+    const today = new Date().toISOString().split('T')[0];
+    const id = Date.now().toString();
+    const newEntry = {
+      area: "", project: "", apvNo: "", batchNo: "",
+      previousApv: "", reprocessApv: "", reprocessBatchNo: "",
+      dueDate: "", amountDue: 0, discount: 0, typeEndorsement: "Normal",
+      status: "Waiting",
+      magInitialStatus: "Pending", magInitialInDate: today, magInitialOutDate: "",
+      treasuryUbpStatus: "Waiting", treasuryUbpInDate: "", treasuryUbpOutDate: "",
+      magFinalStatus: "Waiting", magFinalInDate: "", magFinalOutDate: "",
+      signatoryStatus: "Waiting", signatoryInDate: "", signatoryOutDate: "",
+      treasuryMcStatus: "Waiting", treasuryMcInDate: "", treasuryMcOutDate: "",
+      apStatus: "Waiting", apInDate: "", apOutDate: "",
+      eaStatus: "Blank",
+      checkReceivedIn: "", checkReceivedOut: "",
+      lateEndorsementIn: "", lateEndorsementOut: "",
+      paidIn: "", paidOut: "",
+      updatedAt: new Date().toISOString(),
+      createdBy: user?.uid || 'anonymous'
+    };
+    
+    await saveToCloud(id, newEntry);
+  };
+
+  const updateField = (id, field, value) => {
+    const item = data.find(i => i.id === id);
+    if (!item) return;
+
+    let updatedFields = { [field]: value, updatedAt: new Date().toISOString() };
+    if (field === 'typeEndorsement' && (value.includes('Declined') || value === 'Returned Checks')) {
+      updatedFields.amountDue = 0;
+      updatedFields.discount = 0;
+    }
+    
+    saveToCloud(id, updatedFields);
+  };
+
+  const executeDelete = async () => {
+    if (!deleteConfirm || !user) return;
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'rpt_logs', deleteConfirm.toString());
+      await deleteDoc(docRef);
+      setDeleteConfirm(null);
+      triggerToast("Record Deleted");
+    } catch (err) {
+      console.error("Delete error:", err);
+    }
+  };
+
+  const toggleProcess = (id, stepId) => {
+    const item = data.find(i => i.id === id);
+    if (!item) return;
+
+    const currentIndex = WORKFLOW_STEPS.findIndex(s => s.id === stepId);
+    const today = new Date().toISOString().split('T')[0];
+    
+    const currentStatus = item[`${stepId}Status`];
+    const nextStatus = currentStatus === 'Done' ? 'Pending' : 'Done';
+    
+    let updated = { 
+      [`${stepId}Status`]: nextStatus,
+      updatedAt: new Date().toISOString() 
+    };
+
+    if (nextStatus === 'Done') {
+        updated[`${stepId}OutDate`] = today;
+        if (currentIndex < WORKFLOW_STEPS.length - 1) {
+            const nextStep = WORKFLOW_STEPS[currentIndex + 1];
+            updated[`${nextStep.id}InDate`] = today;
+            updated[`${nextStep.id}Status`] = 'Pending';
+        }
+    } else {
+        updated[`${stepId}OutDate`] = "";
+    }
+    
+    saveToCloud(id, updated);
+  };
+
+  const handleExport = (format, exportData, titleSuffix) => {
+    if (format === 'excel') {
+      if (!window.XLSX) return;
+      const worksheet = window.XLSX.utils.json_to_sheet(exportData.map((item, index) => ({
+        'No.': index + 1,
+        'Area': item.area,
+        'Project': item.project,
+        'APV#': item.apvNo,
+        'Batch#': item.batchNo,
+        'Prev APV': item.previousApv,
+        'Reprocess APV#': item.reprocessApv,
+        'Reprocess Batch#': item.reprocessBatchNo,
+        'Due Date': item.dueDate,
+        'Amount Due': item.amountDue,
+        'Discount': item.discount,
+        'Status': item.typeEndorsement,
+        'Overdue Days': item.meta?.overdueDays || 0
+      })));
+      const workbook = window.XLSX.utils.book_new();
+      window.XLSX.utils.book_append_sheet(workbook, worksheet, "Report");
+      window.XLSX.writeFile(workbook, `RPT_${titleSuffix}_${new Date().toISOString().split('T')[0]}.xlsx`);
+    } else {
+      if (!window.jspdf) return;
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF('l', 'mm', 'a4');
+     
+      doc.setFontSize(14);
+      doc.text(`RPT REPORT: ${titleSuffix.toUpperCase()}`, 14, 15);
+      doc.setFontSize(10);
+      doc.text(`Generated: ${new Date().toLocaleString()}`, 14, 22);
+
+      const tableData = exportData.map((item, index) => [
+        index + 1,
+        item.project,
+        item.apvNo,
+        item.previousApv || "-",
+        item.reprocessApv || "-",
+        item.dueDate,
+        `P${Number(item.amountDue).toLocaleString()}`,
+        `P${Number(item.discount).toLocaleString()}`,
+        item.typeEndorsement
+      ]);
+
+      doc.autoTable({
+        startY: 28,
+        head: [['#', 'Project', 'APV#', 'Prev APV', 'Reproc APV', 'Due Date', 'Amount', 'Discount', 'Status']],
+        body: tableData,
+        theme: 'grid',
+        headStyles: { fillColor: [15, 23, 42] },
+        styles: { fontSize: 7 }
+      });
+      doc.save(`RPT_${titleSuffix}.pdf`);
+    }
+  };
+
+  const workflowStats = useMemo(() => {
+    const stats = {};
+    WORKFLOW_STEPS.forEach(step => {
+        stats[step.id] = { pending: [], overdue: [], declined: [], late: [], paid: [], returned: [], reprocessed: [] };
+    });
+
+    const reprocessedPreviousApvs = new Set(
+        data.filter(item => !!item.previousApv).map(item => item.previousApv)
+    );
+
+    data.forEach(item => {
+        const tag = (item.typeEndorsement || "").toUpperCase();
+        const isDeclined = tag.includes('DECLINED');
+        const isReturned = tag.includes('RETURNED');
+        const isReprocessedRecord = !!item.reprocessApv;
+        const isResolvedDeclined = isDeclined && reprocessedPreviousApvs.has(item.apvNo);
+
+        WORKFLOW_STEPS.forEach(step => {
+            const meta = getWorkflowMetadata(item, step.id);
+            const isFinished = item[`${step.id}Status`] === 'Done' || (step.id === 'ea' && item.eaStatus === 'Paid');
+            const enriched = { ...item, meta };
+
+            if (isReprocessedRecord) stats[step.id].reprocessed.push(enriched);
+            else if (isReturned) stats[step.id].returned.push(enriched);
+            else if (isDeclined && !isResolvedDeclined) stats[step.id].declined.push(enriched);
+
+            if (meta.hasBeenOverdue) stats[step.id].overdue.push(enriched);
+            if (meta.isPastGlobalDue) stats[step.id].late.push(enriched);
+
+            if (!isFinished && !isDeclined && !isReturned && !isReprocessedRecord && item[`${step.id}Status`] !== 'Waiting') {
+                stats[step.id].pending.push(enriched);
+            }
+
+            if (isFinished && step.id === 'ea') stats[step.id].paid.push(enriched);
+        });
+    });
+    return stats;
+  }, [data]);
+
+  const activeDrilldownData = useMemo(() => {
+    if (!dashFilter.type || !selectedWorkflow) return [];
+    return workflowStats[selectedWorkflow][dashFilter.type];
+  }, [workflowStats, selectedWorkflow, dashFilter]);
+
+  const drilldownTotals = useMemo(() => {
+    return activeDrilldownData.reduce((acc, curr) => {
+        acc.amount += Number(curr.amountDue || 0);
+        acc.discount += Number(curr.discount || 0);
+        return acc;
+    }, { amount: 0, discount: 0 });
+  }, [activeDrilldownData]);
+
+  const totals = useMemo(() => {
+    return data.reduce((acc, curr) => {
+        acc.amount += Number(curr.amountDue || 0);
+        acc.discount += Number(curr.discount || 0);
+        return acc;
+    }, { amount: 0, discount: 0 });
+  }, [data]);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center flex-col gap-6">
+        <div className="relative">
+           <div className="w-16 h-16 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin"></div>
+           <RefreshCw className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-blue-500 animate-pulse" size={24} />
+        </div>
+        <div className="text-center">
+            <p className="text-blue-400 font-black text-xs uppercase tracking-[0.3em] mb-2">Syncing Data Protocol...</p>
+            <p className="text-slate-500 text-[10px] uppercase tracking-widest">Ensuring real-time cloud connection</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#f8fafc] flex flex-col font-sans text-slate-900">
+      <input type="file" ref={fileInputRef} onChange={importWorkspace} className="hidden" accept=".json" />
+      
+      {/* Toast Notification */}
+      {showSaveToast && (
+        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[100] bg-slate-900 text-white px-6 py-3 rounded-full shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 duration-300">
+          <CheckCircle2 size={18} className="text-emerald-400" />
+          <span className="text-[10px] font-black uppercase tracking-widest">{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Share Modal */}
+      {showShareModal && (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
+            <div className="bg-white w-full max-w-xl rounded-[2.5rem] shadow-2xl p-8 animate-in zoom-in-95 duration-200 overflow-hidden relative">
+                <div className="absolute top-0 right-0 w-32 h-32 bg-blue-50 rounded-full -translate-y-12 translate-x-12 -z-10"></div>
+                
+                <div className="flex justify-between items-start mb-6">
+                    <div className="bg-blue-100 p-4 rounded-3xl text-blue-600">
+                        <Share2 size={32} />
+                    </div>
+                    <button onClick={() => setShowShareModal(false)} className="p-2 hover:bg-slate-100 rounded-full transition-colors">
+                        <X size={20} className="text-slate-400" />
+                    </button>
+                </div>
+
+                <h3 className="text-xl font-black uppercase tracking-tight text-slate-900 mb-2">Workspace Portability</h3>
+                <p className="text-sm text-slate-500 font-medium leading-relaxed mb-6">
+                    If users are experiencing errors with the link, use the **Portability Method** below to manually share the database.
+                </p>
+                
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+                    <button onClick={exportWorkspace} className="flex flex-col items-center gap-3 p-6 rounded-3xl border border-blue-100 bg-blue-50/50 hover:bg-blue-100 transition-all text-left group">
+                        <div className="p-3 bg-blue-600 text-white rounded-2xl group-hover:scale-110 transition-transform">
+                            <Download size={20} />
+                        </div>
+                        <div className="text-center">
+                            <span className="block text-[10px] font-black uppercase text-blue-700 mb-1">Method 1: Export</span>
+                            <span className="text-[9px] text-blue-600 font-medium">Download entire database as a file</span>
+                        </div>
+                    </button>
+
+                    <button onClick={() => fileInputRef.current?.click()} className="flex flex-col items-center gap-3 p-6 rounded-3xl border border-slate-100 bg-slate-50 hover:bg-slate-100 transition-all group">
+                        <div className="p-3 bg-slate-800 text-white rounded-2xl group-hover:scale-110 transition-transform">
+                            <Upload size={20} />
+                        </div>
+                        <div className="text-center">
+                            <span className="block text-[10px] font-black uppercase text-slate-700 mb-1">Method 2: Import</span>
+                            <span className="text-[9px] text-slate-500 font-medium">Load data from a shared file</span>
+                        </div>
+                    </button>
+                </div>
+
+                <div className="bg-slate-50 p-5 rounded-3xl border border-slate-200">
+                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-3 block">Method 3: Direct URL (Fastest)</label>
+                    <div className="flex gap-2">
+                        <input readOnly value={window.location.href} className="flex-1 bg-white border border-slate-200 px-4 rounded-xl text-[10px] font-bold text-slate-600 outline-none truncate" />
+                        <button onClick={() => copyToClipboard(window.location.href)} className="bg-slate-900 p-3 rounded-xl hover:bg-slate-800 text-white transition-all shadow-lg shadow-slate-900/20">
+                            <Copy size={16} />
+                        </button>
+                    </div>
+                </div>
+
+                <div className="mt-8 flex justify-end">
+                    <button onClick={() => setShowShareModal(false)} className="px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest bg-slate-100 text-slate-600 hover:bg-slate-200 transition-all">
+                        Close
+                    </button>
+                </div>
+            </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteConfirm && (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
+            <div className="bg-white w-full max-w-md rounded-[2.5rem] shadow-2xl p-8 animate-in zoom-in-95 duration-200">
+                <div className="flex justify-between items-start mb-6">
+                    <div className="bg-rose-100 p-4 rounded-3xl text-rose-600">
+                        <AlertTriangle size={32} />
+                    </div>
+                    <button onClick={() => setDeleteConfirm(null)} className="p-2 hover:bg-slate-100 rounded-full transition-colors">
+                        <X size={20} className="text-slate-400" />
+                    </button>
+                </div>
+                <h3 className="text-xl font-black uppercase tracking-tight text-slate-900 mb-2">Delete Record?</h3>
+                <p className="text-sm text-slate-500 font-medium leading-relaxed mb-8">
+                    This action will permanently remove this record from the cloud database. This cannot be undone.
+                </p>
+                <div className="flex gap-3">
+                    <button onClick={() => setDeleteConfirm(null)} className="flex-1 px-6 py-4 rounded-2xl text-xs font-black uppercase tracking-widest bg-slate-100 text-slate-600 hover:bg-slate-200 transition-all">
+                        Cancel
+                    </button>
+                    <button onClick={executeDelete} className="flex-1 px-6 py-4 rounded-2xl text-xs font-black uppercase tracking-widest bg-rose-600 text-white shadow-xl shadow-rose-900/20 hover:bg-rose-700 transition-all">
+                        Delete
+                    </button>
+                </div>
+            </div>
+        </div>
+      )}
+
+      <header className="bg-slate-900 text-white p-4 shadow-xl flex items-center justify-between sticky top-0 z-50 print:hidden">
+        <div className="flex items-center gap-4">
+          <div className="bg-blue-600 p-2.5 rounded-xl shadow-lg shadow-blue-500/20"><History size={24} /></div>
+          <div>
+            <h1 className="text-xl font-black tracking-tighter uppercase leading-none">SUMMARY OF PROCESSED RPT</h1>
+            <div className="flex items-center gap-3 mt-1.5">
+                <p className="text-[10px] text-blue-400 font-bold tracking-[0.2em] uppercase flex items-center gap-2">
+                    {user ? <Cloud size={12} className="text-emerald-400" /> : <CloudOff size={12} className="text-rose-400" />} 
+                    Cloud Sync Active
+                </p>
+                <div className="h-3 w-px bg-slate-700"></div>
+                <button onClick={() => setShowShareModal(true)} className="text-[10px] text-slate-400 hover:text-white font-bold tracking-widest uppercase flex items-center gap-2 transition-colors group">
+                    <Share2 size={12} className="group-hover:scale-125 transition-transform" /> Portability & Share
+                </button>
+            </div>
+          </div>
+        </div>
+        <div className="flex gap-3">
+            <div className="flex bg-slate-800 rounded-xl p-1 border border-slate-700">
+                <TabBtn active={activeTab === 'dashboard'} onClick={() => setActiveTab('dashboard')} label="Dashboard" icon={<LayoutDashboard size={16}/>} />
+                <TabBtn active={activeTab === 'table'} onClick={() => setActiveTab('table')} label="Full Logs" icon={<Table size={16}/>} />
+            </div>
+            <button onClick={() => window.print()} className="bg-rose-600 px-5 py-2.5 rounded-xl text-xs font-black transition hover:bg-rose-700 shadow-lg shadow-rose-900/20 active:scale-95 flex items-center gap-2">
+                <Printer size={14} /> PRINT
+            </button>
+        </div>
+      </header>
+
+      <main className="flex-1 p-6">
+        {activeTab === 'dashboard' ? (
+          <div className="max-w-[1500px] mx-auto space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <StatCard label="Total Volume" val={data.length} />
+                <StatCard label="Amount Due" val={`₱${totals.amount.toLocaleString()}`} color="text-blue-600" />
+                <StatCard label="Total Discount" val={`₱${totals.discount.toLocaleString()}`} color="text-emerald-500" />
+            </div>
+
+            <div className="bg-white rounded-[2rem] border border-slate-200 shadow-xl overflow-hidden">
+                <div className="p-6 border-b bg-slate-50 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                        <div className="bg-slate-900 p-2 rounded-xl text-white"><Layers size={18}/></div>
+                        <h2 className="font-black text-sm uppercase tracking-tight text-slate-800">Workflow Department</h2>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                        {WORKFLOW_STEPS.map(step => (
+                            <button key={step.id} onClick={() => { setSelectedWorkflow(step.id); setDashFilter({type:null}); }}
+                                className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border ${selectedWorkflow === step.id ? 'bg-slate-900 text-white border-slate-900 shadow-lg' : 'bg-white text-slate-400 border-slate-100 hover:border-slate-300'}`}>
+                                {step.label}
+                            </button>
+                        ))}
+                    </div>
+                </div>
+
+                <div className="p-8 grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
+                    <DashboardMiniCard label="Pending" count={workflowStats[selectedWorkflow].pending.length} color="blue" active={dashFilter.type === 'pending'} onClick={() => setDashFilter({type:'pending'})} />
+                    <DashboardMiniCard label="Overdue" count={workflowStats[selectedWorkflow].overdue.length} color="red" active={dashFilter.type === 'overdue'} onClick={() => setDashFilter({type:'overdue'})} />
+                    <DashboardMiniCard label="Declined" count={workflowStats[selectedWorkflow].declined.length} color="orange" active={dashFilter.type === 'declined'} onClick={() => setDashFilter({type:'declined'})} />
+                    <DashboardMiniCard label="Returned" count={workflowStats[selectedWorkflow].returned.length} color="rose" active={dashFilter.type === 'returned'} onClick={() => setDashFilter({type:'returned'})} />
+                    <DashboardMiniCard label="Late Endorsed" count={workflowStats[selectedWorkflow].late.length} color="amber" active={dashFilter.type === 'late'} onClick={() => setDashFilter({type:'late'})} />
+                    <DashboardMiniCard label="Reprocessed" count={workflowStats[selectedWorkflow].reprocessed.length} color="purple" active={dashFilter.type === 'reprocessed'} onClick={() => setDashFilter({type:'reprocessed'})} />
+                    <DashboardMiniCard label="Paid/Done" count={workflowStats[selectedWorkflow].paid.length} color="green" active={dashFilter.type === 'paid'} onClick={() => setDashFilter({type:'paid'})} />
+                </div>
+            </div>
+
+            {dashFilter.type && (
+                <div className="bg-white rounded-[2rem] shadow-2xl border border-slate-200 overflow-hidden animate-in slide-in-from-bottom-2 duration-300">
+                    <div className="p-5 bg-slate-900 text-white flex flex-col sm:flex-row justify-between items-center gap-4">
+                        <div className="flex items-center gap-2 font-black uppercase tracking-widest text-[11px]">
+                            <ShieldAlert size={16}/> {dashFilter.type} records in {WORKFLOW_STEPS.find(s => s.id === selectedWorkflow)?.label}
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button
+                                onClick={() => handleExport('excel', activeDrilldownData, `${selectedWorkflow}_${dashFilter.type}`)}
+                                className="text-[9px] font-black uppercase bg-emerald-600 hover:bg-emerald-700 px-4 py-2 rounded-xl transition flex items-center gap-2"
+                            >
+                                <FileSpreadsheet size={14}/> Excel Export
+                            </button>
+                            <button onClick={() => setDashFilter({type:null})} className="text-[9px] font-black uppercase bg-white/10 px-4 py-2 rounded-xl transition hover:bg-white/20 ml-2">Close View</button>
+                        </div>
+                    </div>
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-[11px]">
+                            <thead className="bg-slate-50 font-black uppercase text-[9px] text-slate-500 border-b">
+                                <tr>
+                                    <th className="p-4 text-left">Project</th>
+                                    <th className="p-4 text-left">Amount</th>
+                                    <th className="p-4 text-left text-emerald-600">Discount</th>
+                                    <th className="p-4 text-left">APV#</th>
+                                    <th className="p-4 text-left text-purple-600 bg-purple-50/20">Reprocess APV#</th>
+                                    <th className="p-4 text-left">Due Date</th>
+                                    <th className="p-4 text-right">Status Detail</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {activeDrilldownData.map(item => (
+                                    <tr key={item.id} className="border-b hover:bg-slate-50 transition-colors">
+                                        <td className="p-4 font-bold">{item.project}</td>
+                                        <td className="p-4 font-black text-blue-600">₱{Number(item.amountDue).toLocaleString()}</td>
+                                        <td className="p-4 font-black text-emerald-600">₱{Number(item.discount).toLocaleString()}</td>
+                                        <td className="p-4 font-black text-slate-900 uppercase">{item.apvNo || "-"}</td>
+                                        <td className="p-4 font-black text-purple-700 bg-purple-50/20 uppercase tracking-tighter">{item.reprocessApv || "-"}</td>
+                                        <td className="p-4 text-slate-400 font-medium">{item.dueDate}</td>
+                                        <td className={`p-4 text-right font-black ${dashFilter.type === 'returned' ? 'text-orange-600' : 'text-red-600'}`}>
+                                            {item.meta.overdueDays > 0 ? `+${item.meta.overdueDays} Days` : 'ON SCHEDULE'}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            )}
+          </div>
+        ) : (
+          <div className="bg-white rounded-[2rem] shadow-2xl border border-slate-200 overflow-hidden flex flex-col h-[calc(100vh-160px)]">
+            <div className="p-4 border-b bg-slate-50 flex items-center gap-4">
+              <div className="relative flex-1">
+                <Search className="absolute left-4 top-3.5 text-slate-400" size={16} />
+                <input className="pl-12 pr-4 py-3.5 w-full border border-slate-200 rounded-2xl text-xs font-bold outline-none focus:ring-4 focus:ring-blue-100 transition-all" placeholder="Search logs by APV or Project..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+              </div>
+              <div className="flex gap-2">
+                <button onClick={exportWorkspace} className="flex items-center gap-2 bg-slate-900 text-white px-6 py-3.5 rounded-2xl text-xs font-black shadow-xl shadow-slate-900/20 transition hover:bg-slate-800 active:scale-95">
+                    <Download size={18} /> EXPORT DB
+                </button>
+                <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-2 bg-white text-slate-600 border border-slate-200 px-6 py-3.5 rounded-2xl text-xs font-black shadow-sm transition hover:bg-slate-50 active:scale-95">
+                    <Upload size={18} /> IMPORT DB
+                </button>
+                <button onClick={addNewRow} className="flex items-center gap-2 bg-blue-600 text-white px-8 py-3.5 rounded-2xl text-xs font-black shadow-xl shadow-blue-600/20 transition hover:bg-blue-700 active:scale-95">
+                    <PlusCircle size={18} /> ADD LOG
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-auto flex-1">
+              <table className="w-full text-left border-collapse min-w-[4000px]">
+                <thead className="bg-slate-900 text-white uppercase text-[8px] font-black tracking-[0.15em] sticky top-0 z-30 shadow-xl">
+                  <tr>
+                    <th className="p-4 sticky left-0 bg-slate-900 z-40">#</th>
+                    <th className="p-4">Area</th>
+                    <th className="p-4">Project</th>
+                    <th className="p-4 font-black bg-blue-800/20">APV#</th>
+                    <th className="p-4 bg-blue-800/10">Batch#</th>
+                    <th className="p-4 bg-purple-900/30">Prev APV</th>
+                    <th className="p-4 bg-purple-900/30">Reprocess APV#</th>
+                    <th className="p-4 bg-purple-900/30">Reprocess Batch#</th>
+                    <th className="p-4">Due Date</th>
+                    <th className="p-4 text-blue-400">Amt Due</th>
+                    <th className="p-4 text-emerald-400">Discount</th>
+                    <th className="p-4 min-w-[200px]">Status</th>
+                    {WORKFLOW_STEPS.slice(0,6).map(s => (
+                        <th key={s.id} className="p-4 border-l border-slate-800 text-center bg-slate-800/30">
+                            {s.label}
+                        </th>
+                    ))}
+                    <th className="p-4 border-l border-slate-800 bg-slate-800/60 min-w-[450px]">EA Final Stages</th>
+                    <th className="p-4 sticky right-0 bg-slate-900 text-center min-w-[100px] z-40">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="text-[10px] divide-y divide-slate-100">
+                  {data.filter(i => (i.apvNo||"").toLowerCase().includes(searchTerm.toLowerCase()) || (i.project||"").toLowerCase().includes(searchTerm.toLowerCase())).map((item, idx) => {
+                    const meta = getWorkflowMetadata(item, 'magInitial');
+                    const isOverdue = meta.hasBeenOverdue;
+                    const isDeclined = item.typeEndorsement.includes('Declined');
+
+                    return (
+                      <tr key={item.id} className={`hover:bg-slate-50 transition-colors ${isDeclined ? 'bg-red-50/30' : 'bg-white'}`}>
+                        <td className="p-4 sticky left-0 bg-inherit border-r font-black text-slate-400">{idx+1}</td>
+                        <td className="p-1"><GridInput value={item.area} onChange={v => updateField(item.id, 'area', v)}/></td>
+                        <td className="p-1"><GridInput value={item.project} onChange={v => updateField(item.id, 'project', v)}/></td>
+                        <td className="p-1 font-black text-blue-700 bg-blue-50/10"><GridInput value={item.apvNo} onChange={v => updateField(item.id, 'apvNo', v)}/></td>
+                        <td className="p-1 bg-blue-50/10 font-bold"><GridInput value={item.batchNo} onChange={v => updateField(item.id, 'batchNo', v)}/></td>
+                        <td className="p-1 bg-purple-50/20"><GridInput value={item.previousApv} onChange={v => updateField(item.id, 'previousApv', v)}/></td>
+                        <td className="p-1 bg-purple-50/20"><GridInput value={item.reprocessApv} onChange={v => updateField(item.id, 'reprocessApv', v)}/></td>
+                        <td className="p-1 bg-purple-50/20"><GridInput value={item.reprocessBatchNo} onChange={v => updateField(item.id, 'reprocessBatchNo', v)}/></td>
+                        <td className="p-1"><GridInput type="date" value={item.dueDate} onChange={v => updateField(item.id, 'dueDate', v)}/></td>
+                        <td className="p-1 font-black text-blue-600"><GridInput type="number" value={item.amountDue} onChange={v => updateField(item.id, 'amountDue', v)}/></td>
+                        <td className="p-1 font-black text-emerald-600"><GridInput type="number" value={item.discount} onChange={v => updateField(item.id, 'discount', v)}/></td>
+                       
+                        <td className="p-2 min-w-[200px]">
+                            <div className="relative group">
+                                <select
+                                    value={item.typeEndorsement}
+                                    onChange={(e) => updateField(item.id, 'typeEndorsement', e.target.value)}
+                                    className={`w-full appearance-none bg-white border rounded-xl px-4 py-2.5 text-[9px] font-black uppercase outline-none focus:ring-4 transition-all shadow-sm cursor-pointer ${isDeclined ? 'border-red-300 text-red-600' : 'border-slate-200'}`}
+                                >
+                                    {ENDORSEMENT_TYPES.map(type => (
+                                        <option key={type} value={type}>{type}</option>
+                                    ))}
+                                </select>
+                                <ChevronDown className="absolute right-3 top-3 text-slate-400 pointer-events-none" size={14} />
+                            </div>
+                        </td>
+
+                        {WORKFLOW_STEPS.slice(0, 6).map(step => (
+                            <td key={step.id} className="p-2 border-l border-slate-100 min-w-[150px] bg-slate-50/30">
+                                <div className="flex flex-col gap-1.5">
+                                    <button onClick={() => toggleProcess(item.id, step.id)}
+                                        className={`w-full px-3 py-2 rounded-xl text-[8px] font-black uppercase border transition-all ${item[`${step.id}Status`] === 'Done' ? 'bg-emerald-600 text-white border-emerald-700' : 'bg-white text-orange-500 border-orange-200'}`}>
+                                        {isOverdue && !item[`${step.id}Status`].includes('Done') ? 'OVERDUE' : item[`${step.id}Status`]}
+                                    </button>
+                                    <div className="flex flex-col gap-1">
+                                        <DateMini label="I" val={item[`${step.id}InDate`]} onChange={v => updateField(item.id, `${step.id}InDate`, v)} />
+                                        <DateMini label="O" val={item[`${step.id}OutDate`]} onChange={v => updateField(item.id, `${step.id}OutDate`, v)} />
+                                    </div>
+                                </div>
+                            </td>
+                        ))}
+
+                        <td className="p-2 border-l border-slate-100 min-w-[450px] bg-slate-100/30">
+                            <div className="grid grid-cols-1 gap-3">
+                                <div className="flex items-center gap-2 p-1.5 bg-white/50 rounded-2xl border border-slate-200/50">
+                                    <EAStatusBtn active={item.eaStatus === 'Check Received'} label="Check Received" color="bg-blue-600" onClick={() => updateField(item.id, 'eaStatus', 'Check Received')} />
+                                    <div className="flex gap-1 flex-1">
+                                        <DateMini label="In" val={item.checkReceivedIn} onChange={v => updateField(item.id, 'checkReceivedIn', v)} />
+                                        <DateMini label="Out" val={item.checkReceivedOut} onChange={v => updateField(item.id, 'checkReceivedOut', v)} />
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-2 p-1.5 bg-white/50 rounded-2xl border border-slate-200/50">
+                                    <EAStatusBtn active={item.eaStatus === 'Late Endorsement'} label="Late Endorsement" color="bg-amber-500" onClick={() => updateField(item.id, 'eaStatus', 'Late Endorsement')} />
+                                    <div className="flex gap-1 flex-1">
+                                        <DateMini label="In" val={item.lateEndorsementIn} onChange={v => updateField(item.id, 'lateEndorsementIn', v)} />
+                                        <DateMini label="Out" val={item.lateEndorsementOut} onChange={v => updateField(item.id, 'lateEndorsementOut', v)} />
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-2 p-1.5 bg-white/50 rounded-2xl border border-slate-200/50">
+                                    <EAStatusBtn active={item.eaStatus === 'Paid'} label="Paid" color="bg-emerald-600" onClick={() => updateField(item.id, 'eaStatus', 'Paid')} />
+                                    <div className="flex gap-1 flex-1">
+                                        <DateMini label="In" val={item.paidIn} onChange={v => updateField(item.id, 'paidIn', v)} />
+                                        <DateMini label="Out" val={item.paidOut} onChange={v => updateField(item.id, 'paidOut', v)} />
+                                    </div>
+                                </div>
+                            </div>
+                        </td>
+
+                        <td className="p-4 sticky right-0 bg-inherit text-center border-l shadow-[-10px_0_10px_-5px_rgba(0,0,0,0.05)] z-40">
+                            <button onClick={() => setDeleteConfirm(item.id)} className="text-slate-300 hover:text-rose-500 p-2.5 rounded-xl transition-all"><Trash2 size={18}/></button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};
+
+const EAStatusBtn = ({ active, label, color, onClick }) => (
+    <button onClick={onClick} className={`w-32 px-3 py-2.5 rounded-xl text-[7px] font-black uppercase transition-all border shadow-sm ${active ? `${color} text-white border-transparent` : 'bg-white text-slate-400 border-slate-200 hover:border-slate-300'}`}>
+        {label}
+    </button>
+);
+
+const DateMini = ({ label, val, onChange }) => (
+    <div className="flex items-center bg-white border border-slate-200 rounded-xl px-2 flex-1 shadow-sm">
+        <span className="text-[6px] font-black text-slate-300 w-3">{label}</span>
+        <input type="date" value={val || ""} onChange={e => onChange(e.target.value)} className="bg-transparent border-none text-[8px] w-full p-1.5 font-bold outline-none"/>
+    </div>
+);
+
+const DashboardMiniCard = ({ label, count, color, active, onClick }) => {
+    const variants = {
+        blue: active ? "bg-blue-600 text-white shadow-xl shadow-blue-600/20" : "bg-blue-50 text-blue-600 border-blue-100",
+        red: active ? "bg-red-600 text-white shadow-xl shadow-red-600/20" : "bg-red-50 text-red-600 border-red-100",
+        orange: active ? "bg-orange-600 text-white shadow-xl shadow-orange-600/20" : "bg-orange-50 text-orange-600 border-orange-100",
+        rose: active ? "bg-rose-600 text-white shadow-xl shadow-rose-600/20" : "bg-rose-50 text-rose-600 border-rose-100",
+        amber: active ? "bg-amber-600 text-white shadow-xl shadow-amber-600/20" : "bg-amber-50 text-amber-600 border-amber-100",
+        purple: active ? "bg-purple-600 text-white shadow-xl shadow-purple-600/20" : "bg-purple-50 text-purple-600 border-purple-100",
+        green: active ? "bg-emerald-600 text-white shadow-xl shadow-emerald-600/20" : "bg-emerald-50 text-emerald-600 border-emerald-100",
+    };
+    return (
+        <button onClick={onClick} className={`flex flex-col items-center justify-center p-5 rounded-3xl border transition-all active:scale-95 ${variants[color]}`}>
+            <span className="text-3xl font-black leading-none">{count}</span>
+            <span className="text-[8px] font-black uppercase tracking-widest mt-2 opacity-80">{label}</span>
+        </button>
+    );
+};
+
+const StatCard = ({ label, val, color="text-slate-800" }) => (
+    <div className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm transition-hover hover:shadow-lg">
+        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">{label}</p>
+        <p className={`text-3xl font-black tracking-tighter ${color}`}>{val}</p>
+    </div>
+);
+
+const TabBtn = ({ active, onClick, label, icon }) => (
+    <button onClick={onClick} className={`flex items-center gap-2 px-6 py-2.5 rounded-xl text-xs font-black uppercase transition-all ${active ? 'bg-blue-600 text-white shadow-xl shadow-blue-900/40' : 'text-slate-400 hover:text-slate-200'}`}>
+        {icon} {label}
+    </button>
+);
+
+const GridInput = ({ value, onChange, type = "text" }) => (
+    <input type={type} value={value || ""} onChange={e => onChange(e.target.value)} className="w-full p-3 bg-transparent outline-none border border-transparent focus:border-blue-200 focus:bg-white rounded-xl transition-all font-bold" />
+);
+
+export default App;
